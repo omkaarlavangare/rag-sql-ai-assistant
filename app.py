@@ -9,6 +9,7 @@ from typing import Any, TypeGuard
 
 import chainlit as cl
 import pandas as pd
+from chainlit.element import Element
 from langchain_core.messages import BaseMessage
 
 from assistant.config import get_settings
@@ -27,7 +28,7 @@ logger = logging.getLogger("assistant.app")
 STARTER_QUESTIONS = [
     "What were the top 5 products by revenue in the last year?",
     "What is the return window for electronic products?",
-    "Which laptops sold 3 years ago are still under warranty?",
+    "Which laptops sold in 2025 are still covered under the warranty policy?",
 ]
 
 
@@ -67,10 +68,31 @@ def _session_is_authenticated() -> bool:
     return bool(cl.user_session.get("demo_access_allowed"))
 
 
+def _upload_actions() -> list[cl.Action]:
+    """Create upload actions for a current-message data control card."""
+    return [
+        cl.Action(
+            name="upload_excel",
+            label="Upload Excel (.xlsx)",
+            payload={},
+            icon="table",
+        ),
+        cl.Action(
+            name="upload_pdfs",
+            label="Upload PDFs (policy docs)",
+            payload={},
+            icon="file-text",
+        ),
+    ]
+
+
 async def _ask_for_excel() -> None:
     """Prompt the current user to upload one XLSX workbook."""
     response = await cl.AskFileMessage(
-        content="Choose an Excel workbook (.xlsx). Uploading a new workbook replaces the current one.",
+        content=(
+            "Choose an Excel workbook (.xlsx). Uploading a new workbook replaces the current one. "
+            f"Workbook data is limited to {settings.excel_max_cells:,} cells."
+        ),
         accept={"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"]},
         max_size_mb=settings.excel_max_size_mb,
         max_files=1,
@@ -78,27 +100,41 @@ async def _ask_for_excel() -> None:
     ).send()
     if not response:
         await cl.Message(
-            content="No Excel file was uploaded. You can try again at any time."
+            content="No Excel file was uploaded. You can try again at any time.",
+            actions=_upload_actions(),
         ).send()
         return
 
+    await _process_excel_upload(response[0].path, response[0].name)
+
+
+async def _process_excel_upload(file_path: str, source_filename: str | None = None) -> bool:
+    """Load one workbook into the current session and report ingestion errors."""
+    progress = cl.Message(content=f"Loading Excel workbook: {source_filename or 'uploaded file'}...")
+    await progress.send()
     try:
         database = await asyncio.to_thread(
             load_excel,
-            response[0].path,
+            file_path,
             max_file_bytes=_max_bytes(settings.excel_max_size_mb),
             max_sheets=settings.excel_max_sheets,
+            max_cells=settings.excel_max_cells,
+            source_filename=source_filename,
         )
     except (ValueError, OSError) as exc:
         logger.warning("Excel upload rejected: %s", exc)
-        await cl.Message(content=str(exc)).send()
-        return
+        progress.content = str(exc)
+        progress.actions = _upload_actions()
+        await progress.update()
+        return False
     except Exception:
         logger.exception("Unexpected Excel ingestion failure.")
-        await cl.Message(
-            content="I couldn't process that workbook. Please check that it is a valid .xlsx file."
-        ).send()
-        return
+        progress.content = (
+            "I couldn't process that workbook. Please check that it is a valid .xlsx file."
+        )
+        progress.actions = _upload_actions()
+        await progress.update()
+        return False
 
     services = _services()
     if services.database is not None:
@@ -109,7 +145,10 @@ async def _ask_for_excel() -> None:
         f"({database.table_row_counts[table]} rows)"
         for table in database.table_row_counts
     )
-    await cl.Message(content=f"Excel data is ready:\n\n{summary}").send()
+    progress.content = f"Excel data is ready:\n\n{summary}"
+    progress.actions = _upload_actions()
+    await progress.update()
+    return True
 
 
 async def _ask_for_pdfs() -> None:
@@ -117,7 +156,8 @@ async def _ask_for_pdfs() -> None:
     response = await cl.AskFileMessage(
         content=(
             "Choose up to "
-            f"{settings.pdf_max_files} PDF files (maximum {settings.pdf_max_pages} pages total). "
+            f"{settings.pdf_max_files} PDF files (maximum {settings.pdf_max_pages} pages and "
+            f"{settings.pdf_max_text_chars:,} extracted characters total). "
             "A new upload replaces the current PDF collection."
         ),
         accept={"application/pdf": [".pdf"]},
@@ -127,45 +167,94 @@ async def _ask_for_pdfs() -> None:
     ).send()
     if not response:
         await cl.Message(
-            content="No PDF files were uploaded. You can try again at any time."
+            content="No PDF files were uploaded. You can try again at any time.",
+            actions=_upload_actions(),
         ).send()
         return
 
+    await _process_pdf_uploads([item.path for item in response])
+
+
+async def _process_pdf_uploads(file_paths: list[str]) -> bool:
+    """Index PDF files in the current session and report ingestion errors."""
+    progress = cl.Message(content="Reading PDF files and extracting text...")
+    await progress.send()
     try:
         chunks, page_count = await asyncio.to_thread(
             load_pdf_chunks,
-            [item.path for item in response],
+            file_paths,
             max_file_bytes=_max_bytes(settings.pdf_max_size_mb),
             max_files=settings.pdf_max_files,
             max_pages=settings.pdf_max_pages,
+            max_text_chars=settings.pdf_max_text_chars,
         )
+        progress.content = f"Extracted text from {page_count} PDF page(s). Building search index..."
+        await progress.update()
         cache_dir = (
             str(settings.embedding_cache_dir) if settings.embedding_cache_dir is not None else None
         )
-        engine = await asyncio.to_thread(
-            RAGEngine.from_chunks,
-            chunks,
-            cache_dir=cache_dir,
-        )
+        engine = await asyncio.to_thread(RAGEngine.from_chunks, chunks, cache_dir=cache_dir)
     except IngestionError as exc:
         logger.warning("PDF upload rejected: %s", exc)
-        await cl.Message(content=str(exc)).send()
-        return
+        progress.content = str(exc)
+        progress.actions = _upload_actions()
+        await progress.update()
+        return False
     except Exception:
         logger.exception("PDF ingestion or embedding failed.")
-        await cl.Message(
-            content="I couldn't process those PDFs. Please check the files and try again."
-        ).send()
-        return
+        progress.content = "I couldn't process those PDFs. Please check the files and try again."
+        progress.actions = _upload_actions()
+        await progress.update()
+        return False
 
     _services().rag_engine = engine
     sources = ", ".join(sorted({str(item["metadata"]["source"]) for item in chunks}))
-    await cl.Message(
-        content=(
-            f"PDF data is ready: **{page_count} pages**, **{len(chunks)} text chunks** "
-            f"from {sources}."
-        )
-    ).send()
+    progress.content = (
+        f"PDF data is ready: **{page_count} pages**, **{len(chunks)} text chunks** "
+        f"from {sources}."
+    )
+    progress.actions = _upload_actions()
+    await progress.update()
+    return True
+
+
+async def _process_attached_files(message: cl.Message) -> bool:
+    """Ingest supported files attached directly to a chat message."""
+    elements = [
+        element for element in (message.elements or []) if isinstance(element, Element)
+    ]
+    if not elements:
+        return False
+
+    excel_files: list[tuple[str, str]] = []
+    pdf_paths: list[str] = []
+    for element in elements:
+        if not element.path or not element.mime:
+            await cl.Message(
+                content="An attached file could not be accessed. Please try again.",
+                actions=_upload_actions(),
+            ).send()
+            return False
+        if element.mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+            excel_files.append((element.path, element.name))
+        elif element.mime == "application/pdf":
+            pdf_paths.append(element.path)
+        else:
+            await cl.Message(
+                content="Only Excel (.xlsx) and PDF files are supported.",
+                actions=_upload_actions(),
+            ).send()
+            return False
+
+    if len(excel_files) > 1:
+        await cl.Message(
+            content="Attach only one Excel workbook per message.",
+            actions=_upload_actions(),
+        ).send()
+        return False
+    if excel_files and not await _process_excel_upload(*excel_files[0]):
+        return False
+    return not pdf_paths or await _process_pdf_uploads(pdf_paths)
 
 
 async def _load_sample_data() -> None:
@@ -180,6 +269,7 @@ async def _load_sample_data() -> None:
             excel_path,
             max_file_bytes=_max_bytes(settings.excel_max_size_mb),
             max_sheets=settings.excel_max_sheets,
+            max_cells=settings.excel_max_cells,
         )
         chunks, page_count = await asyncio.to_thread(
             load_pdf_chunks,
@@ -187,6 +277,7 @@ async def _load_sample_data() -> None:
             max_file_bytes=_max_bytes(settings.pdf_max_size_mb),
             max_files=settings.pdf_max_files,
             max_pages=settings.pdf_max_pages,
+            max_text_chars=settings.pdf_max_text_chars,
         )
         cache_dir = (
             str(settings.embedding_cache_dir) if settings.embedding_cache_dir is not None else None
@@ -221,13 +312,19 @@ async def _load_sample_data() -> None:
 @cl.action_callback("upload_excel")
 async def upload_excel_action(_: cl.Action) -> None:
     """Start an Excel workbook upload."""
-    await _ask_for_excel()
+    try:
+        await _ask_for_excel()
+    finally:
+        await cl.context.emitter.task_end()
 
 
 @cl.action_callback("upload_pdfs")
 async def upload_pdfs_action(_: cl.Action) -> None:
     """Start a PDF collection upload."""
-    await _ask_for_pdfs()
+    try:
+        await _ask_for_pdfs()
+    finally:
+        await cl.context.emitter.task_end()
 
 
 @cl.action_callback("load_sample")
@@ -336,18 +433,26 @@ async def on_message(message: cl.Message) -> None:
         return
 
     original_question = message.content.strip()
-    if not original_question:
+    has_attachments = bool(message.elements)
+    if not original_question and not has_attachments:
         await cl.Message(content="Please enter a question.").send()
         return
-    if _session_rate_limited():
+    if original_question and _session_rate_limited():
         await cl.Message(
             content=(
                 f"You have reached the current per-session limit of "
                 f"{settings.max_questions_per_window} questions in "
                 f"{settings.rate_limit_window_minutes} minutes. Please wait and try again."
-            )
+            ),
+            actions=_upload_actions(),
         ).send()
         return
+
+    if has_attachments:
+        if not await _process_attached_files(message):
+            return
+        if not original_question:
+            return
 
     services = _services()
     graph = services.graph or build_graph(services)
@@ -414,6 +519,7 @@ async def on_message(message: cl.Message) -> None:
             "The request timed out. Please try a simpler question or reduce the scope of your query."
         )
         await answer_message.stream_token(message_text)
+        answer_message.actions = _upload_actions()
         await answer_message.update()
         _write_qa_log(
             session_id=session_id,
@@ -429,6 +535,7 @@ async def on_message(message: cl.Message) -> None:
             "Something went wrong while answering. Please try again; the error has been logged."
         )
         await answer_message.stream_token(message_text)
+        answer_message.actions = _upload_actions()
         await answer_message.update()
         _write_qa_log(
             session_id=session_id,
@@ -442,7 +549,7 @@ async def on_message(message: cl.Message) -> None:
     if result is None:
         error_message = "The assistant did not return a result. Please try again."
         logger.error("LangGraph completed without yielding a final state.")
-        await cl.Message(content=error_message).send()
+        await cl.Message(content=error_message, actions=_upload_actions()).send()
         _write_qa_log(
             session_id=session_id,
             original_question=original_question,
@@ -453,9 +560,12 @@ async def on_message(message: cl.Message) -> None:
         return
 
     final_answer = result.get("final_answer", "")
+    has_sql_preview = bool(result.get("sql_result", {}).get("records"))
     if not streamed_answer:
         for token in _display_tokens(final_answer):
             await answer_message.stream_token(token)
+    if not has_sql_preview:
+        answer_message.actions = _upload_actions()
     await answer_message.update()
     await _show_agent_steps(result)
     if result.get("sql_result", {}).get("records"):
@@ -465,9 +575,10 @@ async def on_message(message: cl.Message) -> None:
         preview_columns = result["sql_result"]["columns"]
         preview_rows = result["sql_result"]["records"][:10]
         plotly_figure = None
-        if result.get("chart_spec"):
-            plotly_figure = chart_spec_to_figure(result["chart_spec"], preview_rows)
-        elements = [
+        chart_spec = result.get("chart_spec")
+        if chart_spec is not None:
+            plotly_figure = chart_spec_to_figure(chart_spec, preview_rows)
+        elements: list[Element] = [
             cl.Dataframe(
                 data=pd.DataFrame(preview_rows, columns=preview_columns),
                 display="inline",
@@ -479,6 +590,7 @@ async def on_message(message: cl.Message) -> None:
         await cl.Message(
             content=f"**SQL result preview**\n\n{preview}",
             elements=elements,
+            actions=_upload_actions(),
         ).send()
 
     services.chat_history.extend(

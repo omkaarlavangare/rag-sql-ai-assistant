@@ -1,11 +1,15 @@
 """In-memory cosine-similarity retrieval with FastEmbed CPU embeddings."""
 
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 import numpy as np
 from fastembed import TextEmbedding
+
+_embedding_lock = threading.Lock()
+_embedding_model: TextEmbedding | None = None
 
 
 @dataclass(frozen=True)
@@ -60,7 +64,7 @@ class NumpyVectorStore:
 
 
 class RAGEngine:
-    """Own a FastEmbed encoder and a replaceable session-local vector store."""
+    """Use a process-shared encoder with a session-local vector store."""
 
     def __init__(self, embedding: TextEmbedding, store: VectorStore) -> None:
         self._embedding = embedding
@@ -74,25 +78,40 @@ class RAGEngine:
         cache_dir: str | None = None,
     ) -> "RAGEngine":
         """Embed all extracted chunks and build an in-memory store."""
-        encoder = TextEmbedding(
-            model_name="BAAI/bge-small-en-v1.5",
-            cache_dir=cache_dir,
-            providers=["CPUExecutionProvider"],
-        )
+        global _embedding_model
+        with _embedding_lock:
+            if _embedding_model is None:
+                _embedding_model = TextEmbedding(
+                    model_name="BAAI/bge-small-en-v1.5",
+                    cache_dir=cache_dir,
+                    threads=1,
+                    providers=["CPUExecutionProvider"],
+                )
+            encoder = _embedding_model
         stored = [
             StoredChunk(text=item["text"], metadata=dict(item["metadata"])) for item in chunks
         ]
-        vectors = np.asarray(
-            list(encoder.embed([chunk.text for chunk in stored])),
-            dtype=np.float32,
-        )
+        with _embedding_lock:
+            vectors = np.asarray(
+                list(
+                    encoder.embed(
+                        [chunk.text for chunk in stored],
+                        batch_size=8,
+                    )
+                ),
+                dtype=np.float32,
+            )
         store = NumpyVectorStore()
         store.add(vectors, stored)
         return cls(encoder, store)
 
     def retrieve(self, question: str, top_k: int) -> list[dict[str, Any]]:
         """Embed a query and return the nearest source-attributed chunks."""
-        vector = np.asarray(next(iter(self._embedding.query_embed(question))), dtype=np.float32)
+        with _embedding_lock:
+            vector = np.asarray(
+                next(iter(self._embedding.query_embed(question))),
+                dtype=np.float32,
+            )
         return [
             {"text": chunk.text, "metadata": chunk.metadata, "score": score}
             for chunk, score in self._store.search(vector, top_k)

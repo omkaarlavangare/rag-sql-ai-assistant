@@ -1,5 +1,6 @@
 """PDF page extraction and recursive text chunking."""
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -11,13 +12,14 @@ from assistant.ingest import IngestionError
 
 
 def load_pdf_chunks(
-    file_paths: list[str | Path],
+    file_paths: Sequence[str | Path],
     *,
     max_file_bytes: int,
     max_files: int,
     max_pages: int,
+    max_text_chars: int = 1_000_000,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Extract bounded PDF text into chunks carrying source and one-based page metadata."""
+    """Extract bounded PDF text into source-attributed chunks."""
     if not file_paths:
         raise IngestionError("Upload at least one PDF document.")
     if len(file_paths) > max_files:
@@ -30,6 +32,7 @@ def load_pdf_chunks(
     )
     chunks: list[dict[str, Any]] = []
     page_count = 0
+    text_char_count = 0
     for raw_path in file_paths:
         path = Path(raw_path)
         if path.suffix.lower() != ".pdf":
@@ -50,6 +53,11 @@ def load_pdf_chunks(
         for page_index, page in enumerate(reader.pages, start=1):
             page_count += 1
             text = page.extract_text() or ""
+            text_char_count += len(text)
+            if text_char_count > max_text_chars:
+                raise IngestionError(
+                    f"The uploaded PDFs exceed the {max_text_chars:,}-character extracted-text limit."
+                )
             if not text.strip():
                 continue
             page_chunks = splitter.create_documents(

@@ -58,3 +58,32 @@ def test_load_excel_rejects_sheet_limit(tmp_path: Path) -> None:
         assert "allowed 1 sheets" in str(exc)
     else:
         raise AssertionError("Expected the workbook sheet count to be rejected.")
+
+
+def test_load_excel_rejects_cell_limit(tmp_path: Path) -> None:
+    """Workbook rows are bounded by the configured total cell limit."""
+    path = tmp_path / "source.xlsx"
+    _make_workbook(path)
+
+    with pytest.raises(ValueError, match="2-cell data limit"):
+        load_excel(path, max_file_bytes=1024 * 1024, max_sheets=10, max_cells=2)
+
+
+def test_load_excel_uses_original_filename_when_upload_path_has_no_extension(
+    tmp_path: Path,
+) -> None:
+    """Chainlit's temporary upload path does not need to retain the user's suffix."""
+    original_path = tmp_path / "source.xlsx"
+    upload_path = tmp_path / "temporary-upload"
+    _make_workbook(original_path)
+    original_path.replace(upload_path)
+
+    database = load_excel(
+        upload_path,
+        max_file_bytes=1024 * 1024,
+        max_sheets=10,
+        source_filename="orders.xlsx",
+    )
+
+    assert database.table_row_counts["sales_orders"] == 2
+    database.close()

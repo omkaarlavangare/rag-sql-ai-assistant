@@ -25,9 +25,11 @@ class Settings(BaseSettings):
     google_api_key: str = ""
     excel_max_size_mb: int = Field(default=5, ge=1)
     excel_max_sheets: int = Field(default=10, ge=1)
+    excel_max_cells: int = Field(default=100_000, ge=1)
     pdf_max_size_mb: int = Field(default=10, ge=1)
     pdf_max_files: int = Field(default=3, ge=1, le=10)
     pdf_max_pages: int = Field(default=100, ge=1)
+    pdf_max_text_chars: int = Field(default=1_000_000, ge=1)
     rag_top_k: int = Field(default=4, ge=1)
     sql_max_rows: int = Field(default=200, ge=1)
     sql_timeout_seconds: float = Field(default=5.0, gt=0)

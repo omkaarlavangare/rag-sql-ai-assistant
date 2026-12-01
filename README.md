@@ -44,7 +44,9 @@ For Gemini, set `LLM_PROVIDER=gemini`, `LLM_MODEL=gemini-2.5-flash`, and
 `llama-3.3-70b-versatile`; override it with `LLM_MODEL` if needed.
 
 At chat start, use **Load sample data** or the separate Excel and PDF upload
-buttons. The bundled samples can also be regenerated with:
+buttons. You can also attach Excel/PDF files directly to a chat message; files
+are ingested before the accompanying question is answered. The bundled samples
+can also be regenerated with:
 
 ```powershell
 uv run python sample_data/make_samples.py
@@ -76,9 +78,11 @@ questions below. Stop the container with `Ctrl+C`.
 | --- | ---: | --- |
 | Excel workbook size | 5 MB | `EXCEL_MAX_SIZE_MB` |
 | Excel sheets | 10 | `EXCEL_MAX_SHEETS` |
+| Excel data cells across workbook | 100,000 | `EXCEL_MAX_CELLS` |
 | Each PDF size | 10 MB | `PDF_MAX_SIZE_MB` |
 | PDF files per upload | 3 | `PDF_MAX_FILES` |
 | PDF pages across an upload | 100 | `PDF_MAX_PAGES` |
+| Extracted PDF text across upload | 1,000,000 characters | `PDF_MAX_TEXT_CHARS` |
 | Retrieved PDF chunks | 4 | `RAG_TOP_K` |
 | Maximum SQL result rows | 200 | `SQL_MAX_ROWS` |
 | SQL execution time | 5 seconds | `SQL_TIMEOUT_SECONDS` |
@@ -88,6 +92,16 @@ Uploading PDFs replaces that session's current PDF collection. No uploaded
 data, database connection, vector store, or chat history is shared across user
 sessions. Generated SQL is parsed by SQLGlot and only one bounded SQLite
 `SELECT` can execute on a query-only connection.
+
+The embedding model is loaded once per app process and reused for inference;
+each session still owns separate document vectors and source metadata. Its
+inference uses one CPU thread and small batches to limit memory spikes. Excel
+data is loaded sheet-by-sheet into one query-only SQLite connection (without
+keeping duplicate in-memory database copies). File-size limits alone do not
+bound expanded XLSX/PDF contents, so cell and extracted-text caps are enforced
+as well. These are per-upload safety bounds, not a guarantee that every
+deployment fits a 512 MB memory plan; concurrent sessions each add their own
+database, PDF chunks, and vectors.
 
 ## Deploy to Hugging Face Spaces (Docker)
 
@@ -167,7 +181,7 @@ flowchart TD
 
 - `What were the top 5 products by revenue in the last year?`
 - `What is the return window for electronic products?`
-- `Which laptops sold 3 years ago are still under warranty?`
+- `Which laptops sold in 2025 are still covered under the warranty policy?`
 
 ### Evaluation script
 
@@ -183,4 +197,5 @@ Set `DEMO_ACCESS_PASSWORD` in `.env` to require a password before users can ask 
 
 - The app still relies on a hosted model API key for the planner and insight steps.
 - The in-memory database, vector store, and chat history disappear when the session ends or the server restarts.
+- Uploaded data remains memory-resident while its session is active; large datasets or several concurrent sessions may exceed small free-tier memory limits. The default cell/text caps reduce this risk but should be tuned to the host's measured headroom.
 - Free-host disk is ephemeral; logs and any local caches reset after restart.

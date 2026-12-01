@@ -12,7 +12,7 @@ def test_route_classification_examples() -> None:
     cases = [
         ("What were the top 5 products by revenue in the last year?", "sql"),
         ("What is the return window for electronic products?", "rag"),
-        ("Which laptops sold 3 years ago are still under warranty?", "hybrid"),
+        ("Which laptops sold in 2025 are still covered under the warranty policy?", "hybrid"),
         ("How much does shipping cost?", "rag"),
         ("What is the refund policy?", "rag"),
         ("Which products have a warranty of 24 months?", "hybrid"),

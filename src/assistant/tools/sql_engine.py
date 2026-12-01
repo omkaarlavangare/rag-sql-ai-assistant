@@ -11,18 +11,16 @@ class SQLExecutionError(RuntimeError):
 
 
 class SQLiteDatabase:
-    """Keep a private writer alive and expose a query-only reader connection."""
+    """Keep one private in-memory connection in query-only mode after loading."""
 
     def __init__(
         self,
-        writer: sqlite3.Connection,
-        reader: sqlite3.Connection,
+        connection: sqlite3.Connection,
         schema_summary: str,
         table_row_counts: dict[str, int],
         table_columns: dict[str, list[str]],
     ) -> None:
-        self._writer = writer
-        self._reader = reader
+        self._connection = connection
         self._lock = threading.Lock()
         self.schema_summary = schema_summary
         self.table_row_counts = table_row_counts
@@ -30,7 +28,7 @@ class SQLiteDatabase:
 
     @classmethod
     def from_writer(cls, writer: sqlite3.Connection, schema_summary: str) -> "SQLiteDatabase":
-        """Create a query-only connection sharing the writer's in-memory database."""
+        """Finalize the loaded database by making its connection query-only."""
         table_names = [
             row[0]
             for row in writer.execute(
@@ -47,12 +45,8 @@ class SQLiteDatabase:
             ]
             for table_name in table_names
         }
-        reader = sqlite3.connect(":memory:", check_same_thread=False)
-        # The standard in-memory database cannot be shared through a second connection;
-        # use a backup to give the reader an isolated, query-only snapshot.
-        writer.backup(reader)
-        reader.execute("PRAGMA query_only = ON")
-        return cls(writer, reader, schema_summary, row_counts, table_columns)
+        writer.execute("PRAGMA query_only = ON")
+        return cls(writer, schema_summary, row_counts, table_columns)
 
     def execute_select(
         self,
@@ -64,12 +58,12 @@ class SQLiteDatabase:
         """Execute an already validated SELECT and return at most ``max_rows`` records."""
         with self._lock:
             started = time.monotonic()
-            self._reader.set_progress_handler(
+            self._connection.set_progress_handler(
                 lambda: int(time.monotonic() - started > timeout_seconds),
                 1_000,
             )
             try:
-                cursor = self._reader.execute(query)
+                cursor = self._connection.execute(query)
                 columns = [description[0] for description in cursor.description or []]
                 rows = cursor.fetchmany(max_rows)
                 records = [
@@ -82,12 +76,11 @@ class SQLiteDatabase:
                     "The query failed or exceeded its execution time limit."
                 ) from exc
             finally:
-                self._reader.set_progress_handler(None, 0)
+                self._connection.set_progress_handler(None, 0)
 
     def close(self) -> None:
-        """Close both connections when replacing or clearing session data."""
-        self._reader.close()
-        self._writer.close()
+        """Close the in-memory connection when replacing or clearing session data."""
+        self._connection.close()
 
 
 def _json_safe(value: Any) -> Any:
