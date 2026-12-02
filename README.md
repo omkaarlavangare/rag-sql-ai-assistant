@@ -5,6 +5,8 @@ colorFrom: blue
 colorTo: indigo
 sdk: docker
 app_port: 7860
+license: mit
+short_description: Agentic AI assistant for RAG, SQL and data analytics
 ---
 
 # AI-Integrated SQL + RAG Assistant
@@ -105,23 +107,27 @@ database, PDF chunks, and vectors.
 
 ## Deploy to Hugging Face Spaces (Docker)
 
-1. Create a new Space and select **Docker** as the Space SDK. The metadata at
-   the top of this README declares the Docker SDK and port `7860`.
-2. Add `GROQ_API_KEY` under the Space's **Settings → Variables and secrets**.
-   Add `LLM_PROVIDER`, `LLM_MODEL`, and other settings there only when
-   overriding defaults. Keep API keys in the host's secret settings; do not
-   commit `.env`.
-3. Push this repository to the Space's Git remote:
+GitHub remains the only source repository. The `main` branch is deployed
+automatically to
+[`omkaarhf/rag-sql-ai-assistant`](https://huggingface.co/spaces/omkaarhf/rag-sql-ai-assistant)
+after the CI workflow passes Ruff and pytest. Pull requests run CI but never
+deploy.
 
-   ```powershell
-   git remote add hf https://huggingface.co/spaces/<HF_USERNAME>/<SPACE_NAME>
-   git push hf main
-   ```
-
-   If your local branch is named `master`, push it to the Space's `main`
-   branch with `git push hf master:main`.
-4. Follow the Space's build and runtime logs, then open its URL and test sample
-   data, Excel/PDF uploads, and the example questions.
+1. Create the Docker Space `omkaarhf/rag-sql-ai-assistant` if it does not
+   already exist. The README metadata below declares the Docker SDK and port
+   `7860`.
+2. Create a Hugging Face access token with write access to this Space and add
+   it to the GitHub repository as the Actions secret `HF_TOKEN`. It is used
+   only by the deployment job; do not put it in the repository or Space
+   runtime settings.
+3. Add `GROQ_API_KEY` under the Space's **Settings → Variables and secrets**.
+   Add `LLM_PROVIDER`, `LLM_MODEL`, and other application settings there only
+   when overriding defaults. Keep model API keys in the Space's secret
+   settings, never in GitHub Actions or committed files.
+4. Push changes to GitHub's `main` branch. Check the CI/CD workflow and the
+   Space's build/runtime logs, then test sample data and uploads. The workflow
+   stages the committed Git revision and uploads it through the Hugging Face
+   Hub API; no additional local Git remote is needed.
 
 The Docker image installs locked dependencies, downloads the FastEmbed model
 during image build, runs as a non-root user, and serves Chainlit on port `7860`.

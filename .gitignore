@@ -17,8 +17,8 @@ venv/
 
 # Runtime files and logs
 .files/
-logs/*.log
-logs/*.jsonl
+logs/*
+!logs/.gitkeep
 
 # Generated caches
 .cache/

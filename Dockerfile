@@ -14,7 +14,7 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 COPY . .
 RUN uv sync --frozen --no-dev \
-    && useradd --create-home --shell /usr/sbin/nologin app \
+    && useradd --uid 1000 --create-home --shell /usr/sbin/nologin app \
     && mkdir -p /home/app/.cache/fastembed /app/logs \
     && chown -R app:app /app /home/app/.cache
 

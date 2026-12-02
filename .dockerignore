@@ -9,7 +9,6 @@ venv/
 # Environment variables and secrets
 .env
 .env.*
-!.env.example
 
 # Python-generated files
 __pycache__/
@@ -41,3 +40,9 @@ htmlcov/
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# Deployment workflows
+.github/
+
+# All runtime logs, including rotated logs
+logs/

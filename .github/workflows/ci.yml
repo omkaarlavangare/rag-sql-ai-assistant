@@ -1,13 +1,18 @@
-name: CI
+name: CI/CD
 
 on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   tests:
     runs-on: ubuntu-latest
+
     steps:
       - name: Check out code
         uses: actions/checkout@v4
@@ -15,10 +20,10 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Install uv
-        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+        run: python -m pip install uv==0.11.29
 
       - name: Install dependencies
         run: uv sync --frozen
@@ -28,3 +33,82 @@ jobs:
 
       - name: Run pytest
         run: uv run pytest -q
+
+  deploy:
+    name: Deploy to Hugging Face Spaces
+    needs: tests
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' &&
+      needs.tests.result == 'success'
+    runs-on: ubuntu-latest
+
+    concurrency:
+      group: huggingface-omkaarhf-rag-sql-ai-assistant
+      cancel-in-progress: false
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned Hugging Face Hub
+        run: python -m pip install huggingface_hub==1.33.0
+
+      - name: Prepare deployment files
+        run: |
+          mkdir -p /tmp/hf-deploy
+          git archive HEAD | tar -x -C /tmp/hf-deploy
+
+      - name: Deploy application
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          from huggingface_hub import HfApi
+
+          token = os.environ.get("HF_TOKEN")
+          if not token:
+              sys.exit("HF_TOKEN is not configured in the GitHub Actions secrets.")
+          api = HfApi(token=token)
+
+          api.upload_folder(
+              folder_path="/tmp/hf-deploy",
+              repo_id="omkaarhf/rag-sql-ai-assistant",
+              repo_type="space",
+              ignore_patterns=[
+                  ".env*",
+                  "**/.env*",
+                  ".venv/**",
+                  "**/.venv/**",
+                  "logs/**",
+                  "**/logs/**",
+                  ".files/**",
+                  "**/.files/**",
+                  ".cache/**",
+                  "**/.cache/**",
+                  "__pycache__/**",
+                  "**/__pycache__/**",
+                  ".pytest_cache/**",
+                  ".ruff_cache/**",
+                  ".github/**",
+                  "*.pem",
+                  "**/*.pem",
+                  "*.key",
+                  "**/*.key",
+                  "*.p12",
+                  "**/*.p12",
+                  "*.pfx",
+                  "**/*.pfx",
+              ],
+              commit_message="Automated deployment from GitHub",
+          )
+          PY
