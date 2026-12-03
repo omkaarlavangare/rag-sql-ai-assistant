@@ -13,9 +13,9 @@ from assistant.state import SessionServices
 from assistant.tools.rag_engine import RAGEngine
 
 CASE_MATRIX = [
-    {"question": "What were the top 5 products by revenue in the last year?", "route": "sql", "contains": ["product", "revenue"]},
-    {"question": "What is the return window for electronic products?", "route": "rag", "contains": ["return", "electronic"]},
-    {"question": "Which laptops sold in 2025 are still covered under the warranty policy?", "route": "hybrid", "contains": ["warranty", "laptop"]},
+    {"question": "What were the top 5 products by total revenue in 2025?", "route": "sql", "contains": ["product", "revenue"]},
+    {"question": "What is the return window for electronic products, and how long does refund processing take?", "route": "rag", "contains": ["return", "refund"]},
+    {"question": "How many laptops purchased in 2025 were still covered under the company warranty as of November 30, 2026?", "route": "hybrid", "contains": ["warranty", "laptop"]},
     {"question": "What were the top 3 customers by order count?", "route": "sql", "contains": ["customer", "count"]},
     {"question": "How much does shipping cost?", "route": "rag", "contains": ["shipping"]},
     {"question": "What is the refund policy?", "route": "rag", "contains": ["refund", "policy"]},

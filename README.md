@@ -296,9 +296,31 @@ flowchart TD
 
 ### Example prompts
 
-- `What were the top 5 products by revenue in the last year?`
-- `What is the return window for electronic products?`
-- `Which laptops sold in 2025 are still covered under the warranty policy?`
+- `What were the top 5 products by total revenue in 2025?`
+- `What is the return window for electronic products, and how long does refund processing take?`
+- `How many laptops purchased in 2025 were still covered under the company warranty as of November 30, 2026?`
+
+### Deterministic sample-data answer key
+
+The bundled Northstar Electronics workbook is synthetic and fixed-seed. It has
+1,500 orders from January 2024 through November 2026, 30 products, 200
+customers, and 100 return records. `orders.revenue` is merchandise revenue
+after membership discounts but before shipping and refunds; monetary values
+are USD.
+
+| Starter route | Expected answer |
+| --- | --- |
+| SQL — top products by total revenue in 2025 | Aster Pro Smartphone — **$48,246.10**; Polaris Pro 16 Laptop — **$46,414.20**; Vega Business 13 Laptop — **$42,217.50**; Aurora 14 Laptop — **$36,706.60**; Nova Fold Smartphone — **$36,689.40**. |
+| RAG — electronics returns and refund timing | Returns are allowed within **30 calendar days after delivery** (delivery day is day zero); approved refunds are processed within **7 business days**. These rules appear on policy pages 1 and 2, respectively. |
+| Hybrid — laptops purchased in 2025 still under warranty on November 30, 2026 | **153 laptop units across 79 purchase transactions.** The policy gives laptops 24 months from purchase; `orders.order_date` is the purchase date. |
+
+Additional locally verified policy/data scenarios: **55 of 100** return records
+meet the date and condition requirements for a standard return (70 requests
+arrive within the 30-day deadline; 30 are late); **700 of 1,500** orders meet
+the USD 500 free-shipping threshold, while all 800 below-threshold orders have
+the USD 12.95 fee. The PDF states the eligibility rules and the workbook
+contains the dates, order values, and return-condition fields needed to check
+them.
 
 ### Evaluation script
 

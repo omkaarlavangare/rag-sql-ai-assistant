@@ -52,9 +52,9 @@ _SESSION_REGISTRY = SessionRegistry(
 )
 _SESSION_CLEANUP_TASK: asyncio.Task[None] | None = None
 STARTER_QUESTIONS = [
-    "What were the top 5 products by revenue in the last year?",
-    "What is the return window for electronic products?",
-    "Which laptops sold in 2025 are still covered under the warranty policy?",
+    "What were the top 5 products by total revenue in 2025?",
+    "What is the return window for electronic products, and how long does refund processing take?",
+    "How many laptops purchased in 2025 were still covered under the company warranty as of November 30, 2026?",
 ]
 
 
@@ -480,8 +480,8 @@ async def _load_sample_data_locked() -> None:
         content=(
             f"Sample data is ready. Excel tables:\n{table_summary}\n\n"
             f"Policy PDF: {page_count} page(s), {len(chunks)} text chunk(s).\n\n"
-            "Try: “What were the top 5 products by revenue in 2025?” or "
-            "“What is the return window for electronic products?”"
+            "Try: “What were the top 5 products by total revenue in 2025?” or "
+            "“What is the return window for electronic products, and how long does refund processing take?”"
         )
     ).send()
 

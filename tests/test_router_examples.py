@@ -38,9 +38,15 @@ class FakePlannerModel:
 def test_route_classification_examples() -> None:
     """The planner should accept structured routes through the shared gateway."""
     cases = [
-        ("What were the top 5 products by revenue in the last year?", "sql"),
-        ("What is the return window for electronic products?", "rag"),
-        ("Which laptops sold in 2025 are still covered under the warranty policy?", "hybrid"),
+        ("What were the top 5 products by total revenue in 2025?", "sql"),
+        (
+            "What is the return window for electronic products, and how long does refund processing take?",
+            "rag",
+        ),
+        (
+            "How many laptops purchased in 2025 were still covered under the company warranty as of November 30, 2026?",
+            "hybrid",
+        ),
         ("How much does shipping cost?", "rag"),
         ("What is the refund policy?", "rag"),
         ("Which products have a warranty of 24 months?", "hybrid"),
