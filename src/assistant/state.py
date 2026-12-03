@@ -1,11 +1,13 @@
 """Typed graph state and per-session service container."""
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Literal, NotRequired, TypedDict
 
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from assistant.config import Settings
+from assistant.llm_gateway import LLMGateway, LLMGatewayError, LLMPurpose, get_llm_gateway
 from assistant.tools.rag_engine import RAGEngine
 from assistant.tools.sql_engine import SQLiteDatabase
 
@@ -61,10 +63,24 @@ class SessionServices:
     graph: Any | None = None
     chat_history: list[dict[str, str]] = field(default_factory=list)
 
-    def get_chat_model(self) -> BaseChatModel:
+    def get_chat_model(self, purpose: LLMPurpose | None = None) -> BaseChatModel:
         """Return this session's lazily initialized hosted chat model."""
+        gateway = self.get_llm_gateway()
+        gateway.ensure_available(purpose)
         if self.chat_model is None:
             from assistant.llm import create_chat_model
 
-            self.chat_model = create_chat_model(self.settings)
+            try:
+                self.chat_model = create_chat_model(self.settings)
+            except asyncio.CancelledError:
+                raise
+            except LLMGatewayError as error:
+                gateway.record_failure(error.category, purpose)
+                raise
+            except Exception as error:
+                raise gateway.construction_error(error, purpose) from error
         return self.chat_model
+
+    def get_llm_gateway(self) -> LLMGateway:
+        """Return the shared process-scoped invocation gateway."""
+        return get_llm_gateway()

@@ -4,8 +4,9 @@ import logging
 import time
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
+from assistant.llm_gateway import LLMErrorCategory, LLMGatewayError
 from assistant.prompts import planner_messages
 from assistant.state import AssistantState, SessionServices, TraceEvent
 
@@ -125,6 +126,30 @@ def _fallback_route(question: str, chat_history: list[dict[str, str]]) -> Planne
     return _keyword_route(question, chat_history)
 
 
+def _planner_failure(
+    state: AssistantState,
+    question: str,
+    started: float,
+    error: LLMGatewayError,
+) -> dict[str, object]:
+    """Return a terminal, sanitized planner failure without selecting another route."""
+    logger.warning("Planner invocation failed (%s).", error.category.value)
+    duration = round((time.perf_counter() - started) * 1000, 2)
+    event: TraceEvent = {
+        "agent": "Planner",
+        "summary": "The planner could not reach a usable model response.",
+        "duration_ms": duration,
+        "error": error.category.value,
+    }
+    return {
+        "standalone_question": question,
+        "route": "general",
+        "plan": ["Report that the hosted language model is unavailable."],
+        "final_answer": error.user_message,
+        "trace": [*state.get("trace", []), event],
+    }
+
+
 async def run_planner(
     state: AssistantState,
     services: SessionServices,
@@ -150,10 +175,12 @@ async def run_planner(
         "quarter",
     }
     try:
-        model = services.get_chat_model()
-        structured_model = model.with_structured_output(PlannerDecision)
-        decision = await structured_model.ainvoke(
-            planner_messages(rewritten_question, chat_history)
+        model = services.get_chat_model("planner")
+        decision = await services.get_llm_gateway().ainvoke_structured(
+            model,
+            PlannerDecision,
+            planner_messages(rewritten_question, chat_history),
+            purpose="planner",
         )
         if not isinstance(decision, PlannerDecision):
             decision = PlannerDecision.model_validate(decision)
@@ -171,8 +198,17 @@ async def run_planner(
         )
         if use_heuristic:
             decision = heuristic
+    except LLMGatewayError as exc:
+        return _planner_failure(state, rewritten_question, started, exc)
+    except ValidationError as exc:
+        return _planner_failure(
+            state,
+            rewritten_question,
+            started,
+            LLMGatewayError(LLMErrorCategory.PROVIDER, "planner", exc),
+        )
     except Exception:
-        logger.exception("Planner model call failed; using rule-based fallback.")
+        logger.exception("Planner processing failed; using rule-based fallback.")
         decision = heuristic
         reason = decision.reason
         route = decision.route

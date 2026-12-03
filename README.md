@@ -21,6 +21,71 @@ The app supports spreadsheet questions (SQL), policy/document questions (RAG),
 questions requiring both sources (hybrid), and general conversation. For
 hybrid questions, it retrieves policy facts before generating the SQL query.
 
+## LLM gateway, retries, and timeouts
+
+Planner structured-output calls, SQL generation, and Insight streaming all go
+through one process-scoped LLM gateway. It tags calls by purpose, preserves
+LangChain responses and stream chunks, and converts provider failures into
+safe user-facing messages. Provider response bodies, API keys, and stack traces
+are not included in those messages. A provider failure stops that graph path;
+it is not retried as an SQL formatting problem.
+
+Automatic SDK retries are disabled for Groq (`max_retries=0`, one initial
+attempt). Gemini's LangChain `max_retries` is translated to Google's
+`HttpRetryOptions.attempts`, which counts total attempts including the original;
+the app sets it to `1`, also meaning one attempt and no retry. SQL generation
+still allows two correction retries, but only after a response fails SQL
+validation. Authentication, quota, network, timeout, and server failures do
+not trigger those correction retries.
+
+`LLM_PROVIDER_TIMEOUT_SECONDS` configures the provider request timeout and
+defaults to 10 seconds. Groq's timeout is in seconds; Gemini's `timeout`
+argument is in milliseconds. This is separate from
+`REQUEST_TIMEOUT_SECONDS` (30 seconds by default), which bounds the complete
+graph run. Graph cancellation stops the local async wait, but cannot guarantee
+that a provider stops processing or billing a request it already received.
+Likewise, cancelling an `asyncio.to_thread` operation does not forcibly stop
+its worker thread.
+
+## API usage protection
+
+Every planner, SQL-generation, and Insight call reserves capacity in the
+process-scoped LLM gateway before invoking a provider. Defaults are 5 calls per
+question, 10 calls in any rolling minute across sessions, and 300 calls per UTC
+day across sessions. Failed and cancelled provider attempts, streaming calls,
+and SQL correction generations all consume one call. A rejected request does
+not invoke a provider or trigger a fallback/retry. The user's question is
+limited to 2,000 characters before the graph starts.
+
+These call counters are in memory. An app restart resets the daily and
+per-minute totals, and separate app processes or replicas have separate
+counters. They are operational safeguards, **not a hard financial or
+provider-enforced spending limit**. Set provider-side spending/usage limits
+and alerts as well; the provider remains authoritative for billing.
+
+The gateway also opens a 60-second cooldown after rate-limit, quota,
+authentication, permission, or model-configuration failures. The cooldown
+applies across sessions in this process and prevents repeated requests while
+the provider/account may be unavailable.
+
+Model calls have purpose-specific output limits: 512 tokens for planning, 512
+for SQL generation, and 1,024 for Insight. Groq receives its `max_tokens`
+parameter; Gemini receives `max_output_tokens`. The provider defines how its
+model's reasoning tokens interact with those generation limits. No tokenizer
+is used to predict input tokens. Instead, the complete serialized prompt,
+including history, schema/evidence and structured-output schema, is rejected
+if it exceeds `LLM_MAX_INPUT_BYTES` (100,000 UTF-8 bytes by default). This byte
+bound is not an exact token count. A daily token budget is therefore not
+implemented: reliable pre-request token reservation is unavailable with the
+current lightweight dependencies. Output-token limits and call budgets do not
+guarantee a maximum bill.
+
+Gateway logs contain purpose, process attempt number, outcome/error category,
+duration, and provider token usage when available. They do not include prompts,
+provider response bodies, credentials, or document contents. Some structured
+provider responses do not expose token usage through LangChain, so those log
+fields may be absent.
+
 ## Requirements
 
 - Python 3.11 or newer
@@ -88,6 +153,13 @@ questions below. Stop the container with `Ctrl+C`.
 | Retrieved PDF chunks | 4 | `RAG_TOP_K` |
 | Maximum SQL result rows | 200 | `SQL_MAX_ROWS` |
 | SQL execution time | 5 seconds | `SQL_TIMEOUT_SECONDS` |
+| LLM calls per question | 5 | `LLM_MAX_CALLS_PER_QUESTION` |
+| LLM calls per rolling minute, process-wide | 10 | `LLM_GLOBAL_CALLS_PER_MINUTE` |
+| LLM calls per UTC day, process-wide | 300 | `LLM_GLOBAL_CALLS_PER_DAY` |
+| User question length | 2,000 characters | `LLM_MAX_QUESTION_CHARS` |
+| Serialized prompt size | 100,000 UTF-8 bytes | `LLM_MAX_INPUT_BYTES` |
+| Planner / SQL / Insight output | 512 / 512 / 1,024 tokens | `LLM_PLANNER_MAX_OUTPUT_TOKENS`, `LLM_SQL_MAX_OUTPUT_TOKENS`, `LLM_INSIGHT_MAX_OUTPUT_TOKENS` |
+| Provider failure cooldown | 60 seconds | `LLM_CIRCUIT_COOLDOWN_SECONDS` |
 
 Uploading a new Excel workbook replaces that session's prior workbook.
 Uploading PDFs replaces that session's current PDF collection. No uploaded
@@ -152,7 +224,9 @@ is already cached. Free-host disks are ephemeral: `logs/app.log` and
 
 ## Logs
 
-`logs/app.log` records application events and failures with rotating backups.
+`logs/app.log` records application events and failures with rotating backups,
+including privacy-preserving LLM purpose, outcome, duration, and available
+provider token usage.
 `logs/qa_log.jsonl` records one JSON object per question with its route, plan,
 SQL, result row count, retrieved source names, per-agent and total latency,
 retry count, and final answer. Uploaded file contents and API keys are not

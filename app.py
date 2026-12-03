@@ -17,6 +17,7 @@ from assistant.graph import build_graph
 from assistant.ingest import IngestionError
 from assistant.ingest.excel_loader import load_excel
 from assistant.ingest.pdf_loader import load_pdf_chunks
+from assistant.llm_gateway import LLMGatewayError, get_llm_gateway, validate_user_question
 from assistant.logging_setup import configure_logging, log_qa_record
 from assistant.state import AssistantState, SessionServices
 from assistant.tools.charts import chart_spec_to_figure
@@ -437,6 +438,11 @@ async def on_message(message: cl.Message) -> None:
     if not original_question and not has_attachments:
         await cl.Message(content="Please enter a question.").send()
         return
+    try:
+        validate_user_question(original_question, settings.llm_max_question_chars)
+    except LLMGatewayError as exc:
+        await cl.Message(content=exc.user_message, actions=_upload_actions()).send()
+        return
     if original_question and _session_rate_limited():
         await cl.Message(
             content=(
@@ -485,30 +491,31 @@ async def on_message(message: cl.Message) -> None:
     await answer_message.send()
     result: AssistantState | None = None
     try:
-        async with asyncio.timeout(settings.request_timeout_seconds):
-            async for event in graph.astream(
-                initial_state,
-                config={"configurable": {"thread_id": session_id}},
-                stream_mode=["messages", "values"],
-                version="v2",
-            ):
-                if event["type"] == "messages":
-                    payload = event["data"]
-                    if isinstance(payload, tuple) and len(payload) == 2:
-                        chunk, metadata = payload
-                        if (
-                            isinstance(chunk, BaseMessage)
-                            and isinstance(metadata, dict)
-                            and metadata.get("langgraph_node") == "insight"
-                        ):
-                            token = _text_content(chunk.content)
-                            if token:
-                                streamed_answer.append(token)
-                                await answer_message.stream_token(token)
-                elif event["type"] == "values":
-                    candidate = event["data"]
-                    if _is_assistant_state(candidate):
-                        result = candidate
+        with get_llm_gateway().question_scope():
+            async with asyncio.timeout(settings.request_timeout_seconds):
+                async for event in graph.astream(
+                    initial_state,
+                    config={"configurable": {"thread_id": session_id}},
+                    stream_mode=["messages", "values"],
+                    version="v2",
+                ):
+                    if event["type"] == "messages":
+                        payload = event["data"]
+                        if isinstance(payload, tuple) and len(payload) == 2:
+                            chunk, metadata = payload
+                            if (
+                                isinstance(chunk, BaseMessage)
+                                and isinstance(metadata, dict)
+                                and metadata.get("langgraph_node") == "insight"
+                            ):
+                                token = _text_content(chunk.content)
+                                if token:
+                                    streamed_answer.append(token)
+                                    await answer_message.stream_token(token)
+                    elif event["type"] == "values":
+                        candidate = event["data"]
+                        if _is_assistant_state(candidate):
+                            result = candidate
     except TimeoutError:
         logger.warning(
             "Graph request timed out for session %s after %.1f seconds.",
@@ -564,6 +571,8 @@ async def on_message(message: cl.Message) -> None:
     if not streamed_answer:
         for token in _display_tokens(final_answer):
             await answer_message.stream_token(token)
+    elif final_answer and "".join(streamed_answer) != final_answer:
+        answer_message.content = final_answer
     if not has_sql_preview:
         answer_message.actions = _upload_actions()
     await answer_message.update()

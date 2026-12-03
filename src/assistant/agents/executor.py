@@ -6,6 +6,7 @@ import re
 import time
 from typing import Any
 
+from assistant.llm_gateway import LLMGatewayError
 from assistant.prompts import sql_messages
 from assistant.state import AssistantState, SessionServices, TraceEvent
 from assistant.tools.sql_engine import SQLExecutionError
@@ -95,21 +96,34 @@ async def run_sql_executor(
     max_retries = 2
     for attempt in range(max_retries + 1):
         try:
-            model = services.get_chat_model()
-            response = await model.ainvoke(
+            model = services.get_chat_model("sql_generation")
+            response = await services.get_llm_gateway().ainvoke(
+                model,
                 sql_messages(
                     state.get("standalone_question", state["question"]),
                     database.schema_summary,
                     state.get("retrieved_facts", []),
                     services.settings.sql_max_rows,
-                )
+                ),
+                purpose="sql_generation",
             )
             query = _sql_from_response(response.content)
             query = validate_select(query, max_rows=services.settings.sql_max_rows)
             break
+        except asyncio.CancelledError:
+            raise
+        except LLMGatewayError as exc:
+            logger.warning("SQL model invocation failed (%s).", exc.category.value)
+            return _sql_error_update(
+                state,
+                started,
+                query,
+                exc.user_message,
+                retry_count=retry_count,
+            )
         except SQLValidationError as exc:
             logger.warning("Generated SQL was blocked by the safety validator: %s", exc)
-            retry_count = attempt + 1
+            retry_count = min(attempt + 1, max_retries)
             if attempt >= max_retries:
                 return _sql_error_update(
                     state,
@@ -120,18 +134,16 @@ async def run_sql_executor(
                     retry_count=retry_count,
                 )
         except Exception as exc:
-            logger.exception("SQL generation failed.")
-            retry_count = attempt + 1
-            if attempt >= max_retries:
-                message = "The SQL query could not be generated. Please try rephrasing your question."
-                return _sql_error_update(
-                    state,
-                    started,
-                    query,
-                    message,
-                    error=exc,
-                    retry_count=retry_count,
-                )
+            logger.exception("SQL response processing failed.")
+            message = "The SQL query could not be prepared. Please try rephrasing your question."
+            return _sql_error_update(
+                state,
+                started,
+                query,
+                message,
+                error=exc,
+                retry_count=retry_count,
+            )
 
     try:
         result = await asyncio.to_thread(

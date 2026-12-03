@@ -1,10 +1,12 @@
 """Grounded answer synthesis."""
 
+import asyncio
 import logging
 import re
 import time
 from typing import Any
 
+from assistant.llm_gateway import LLMGatewayError
 from assistant.prompts import insight_messages
 from assistant.state import AssistantState, SessionServices, TraceEvent
 from assistant.tools.charts import validate_chart_spec
@@ -81,21 +83,29 @@ async def run_insight(
             answer = "I couldn't find relevant text in the uploaded PDFs to answer that question."
         else:
             try:
-                model = services.get_chat_model()
+                model = services.get_chat_model("insight")
                 parts: list[str] = []
-                async for chunk in model.astream(
+                async for chunk in services.get_llm_gateway().astream(
+                    model,
                     insight_messages(
                         state.get("standalone_question", state["question"]),
                         str(route),
                         state.get("sql_result"),
                         state.get("sql_error", ""),
                         state.get("retrieved_chunks", []),
-                    )
+                    ),
+                    purpose="insight",
                 ):
                     text = _text_content(chunk.content)
                     if text:
                         parts.append(text)
                 answer = "".join(parts).strip()
+            except asyncio.CancelledError:
+                raise
+            except LLMGatewayError as exc:
+                logger.warning("Insight invocation failed (%s).", exc.category.value)
+                model_error = exc.category.value
+                answer = exc.user_message
             except Exception:
                 logger.exception("Insight model call failed.")
                 model_error = "The insight model call failed."
