@@ -2,6 +2,9 @@
 
 import asyncio
 import logging
+import shutil
+import sqlite3
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +21,14 @@ from assistant.ingest import IngestionError
 from assistant.ingest.excel_loader import load_excel
 from assistant.ingest.pdf_loader import load_pdf_chunks
 from assistant.llm_gateway import LLMGatewayError, get_llm_gateway, validate_user_question
-from assistant.logging_setup import configure_logging, log_qa_record
+from assistant.logging_setup import configure_logging, log_qa_record, qa_logging_enabled
+from assistant.runtime_controls import (
+    PasswordAttemptLimiter,
+    SessionRegistry,
+    SlidingWindowLimiter,
+    reserve_slot,
+    run_bounded_thread,
+)
 from assistant.state import AssistantState, SessionServices
 from assistant.tools.charts import chart_spec_to_figure
 from assistant.tools.rag_engine import RAGEngine
@@ -26,6 +36,21 @@ from assistant.tools.rag_engine import RAGEngine
 settings = get_settings()
 configure_logging(settings)
 logger = logging.getLogger("assistant.app")
+_GLOBAL_QUESTION_LIMITER = SlidingWindowLimiter(
+    settings.global_max_questions_per_window,
+    settings.rate_limit_window_minutes * 60,
+)
+_PASSWORD_ATTEMPTS = PasswordAttemptLimiter(
+    settings.demo_password_max_failures,
+    settings.demo_password_window_minutes * 60,
+)
+_QUESTION_SLOTS = threading.BoundedSemaphore(settings.max_concurrent_questions)
+_INGESTION_SLOTS = threading.BoundedSemaphore(settings.max_concurrent_ingestions)
+_SESSION_REGISTRY = SessionRegistry(
+    settings.max_active_sessions,
+    settings.session_idle_timeout_seconds,
+)
+_SESSION_CLEANUP_TASK: asyncio.Task[None] | None = None
 STARTER_QUESTIONS = [
     "What were the top 5 products by revenue in the last year?",
     "What is the return window for electronic products?",
@@ -35,6 +60,8 @@ STARTER_QUESTIONS = [
 
 def _services() -> SessionServices:
     """Return the current user's private runtime services."""
+    if not _SESSION_REGISTRY.touch(cl.context.session.id):
+        raise RuntimeError("The session is inactive or has expired.")
     services = cl.user_session.get("services")
     if not isinstance(services, SessionServices):
         services = SessionServices(settings=settings)
@@ -69,8 +96,92 @@ def _session_is_authenticated() -> bool:
     return bool(cl.user_session.get("demo_access_allowed"))
 
 
+def _cleanup_services(value: Any) -> None:
+    """Release resources from a disconnected or expired session."""
+    if isinstance(value, SessionServices):
+        upload_directory = value.upload_directory
+        try:
+            value.cleanup()
+        except sqlite3.Error:
+            logger.warning("A session database could not be closed during cleanup.")
+        if upload_directory is not None:
+            upload_root = (Path(__file__).parent / ".files").resolve()
+            resolved_directory = upload_directory.resolve()
+            if resolved_directory.parent == upload_root and resolved_directory.exists():
+                try:
+                    shutil.rmtree(resolved_directory)
+                except OSError:
+                    logger.warning("A session upload directory could not be removed.")
+
+
+def _expire_idle_sessions() -> None:
+    _SESSION_REGISTRY.expire(_cleanup_services)
+
+
+async def _session_cleanup_loop() -> None:
+    """Periodically release resources belonging to expired sessions."""
+    interval = min(60.0, settings.session_idle_timeout_seconds)
+    while True:
+        await asyncio.sleep(interval)
+        _expire_idle_sessions()
+
+
+def _ensure_session_cleanup_task() -> None:
+    global _SESSION_CLEANUP_TASK
+    if _SESSION_CLEANUP_TASK is None or _SESSION_CLEANUP_TASK.done():
+        _SESSION_CLEANUP_TASK = asyncio.create_task(_session_cleanup_loop())
+
+
+async def _protected_action_allowed() -> bool:
+    """Check that the current session is active and authenticated."""
+    session_id = cl.context.session.id
+    if not _SESSION_REGISTRY.touch(session_id):
+        await cl.Message(content="This session has expired. Please refresh the page.").send()
+        return False
+    if not _session_is_authenticated():
+        await cl.Message(
+            content="This demo is password protected. Enter the password in chat before using actions."
+        ).send()
+        return False
+    return True
+
+
+async def _custom_uploads_allowed() -> bool:
+    """Enforce public-demo upload restrictions at the server boundary."""
+    if not settings.public_demo_mode:
+        return True
+    await cl.Message(
+        content="Custom file uploads are disabled in this public demo. Use the bundled sample data instead."
+    ).send()
+    return False
+
+
+def _delete_uploaded_file(file_path: str | Path) -> None:
+    """Delete an ingested file only when it is inside Chainlit's upload directory."""
+    upload_root = (Path(__file__).parent / ".files").resolve()
+    resolved = Path(file_path).resolve()
+    if upload_root not in resolved.parents:
+        return
+    try:
+        resolved.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("A temporary uploaded file could not be removed.")
+
+
+def _delete_uploaded_files(file_paths: list[str | Path]) -> None:
+    for file_path in file_paths:
+        _delete_uploaded_file(file_path)
+
+
+def _delete_message_uploads(message: cl.Message) -> None:
+    elements = [element for element in (message.elements or []) if isinstance(element, Element)]
+    _delete_uploaded_files([element.path for element in elements if element.path])
+
+
 def _upload_actions() -> list[cl.Action]:
     """Create upload actions for a current-message data control card."""
+    if settings.public_demo_mode:
+        return []
     return [
         cl.Action(
             name="upload_excel",
@@ -89,6 +200,8 @@ def _upload_actions() -> list[cl.Action]:
 
 async def _ask_for_excel() -> None:
     """Prompt the current user to upload one XLSX workbook."""
+    if not await _custom_uploads_allowed():
+        return
     response = await cl.AskFileMessage(
         content=(
             "Choose an Excel workbook (.xlsx). Uploading a new workbook replaces the current one. "
@@ -110,11 +223,32 @@ async def _ask_for_excel() -> None:
 
 
 async def _process_excel_upload(file_path: str, source_filename: str | None = None) -> bool:
-    """Load one workbook into the current session and report ingestion errors."""
+    """Reserve ingestion capacity, enforce mode, and remove temporary upload files."""
+    if not await _custom_uploads_allowed():
+        _delete_uploaded_file(file_path)
+        return False
+    with reserve_slot(_INGESTION_SLOTS) as acquired:
+        if not acquired:
+            _delete_uploaded_file(file_path)
+            await cl.Message(
+                content="Another file is being processed. Please wait and try again."
+            ).send()
+            return False
+        try:
+            return await _process_excel_upload_locked(file_path, source_filename)
+        finally:
+            _delete_uploaded_file(file_path)
+
+
+async def _process_excel_upload_locked(
+    file_path: str,
+    source_filename: str | None = None,
+) -> bool:
+    """Load one workbook while the process-wide ingestion slot is held."""
     progress = cl.Message(content=f"Loading Excel workbook: {source_filename or 'uploaded file'}...")
     await progress.send()
     try:
-        database = await asyncio.to_thread(
+        database = await run_bounded_thread(
             load_excel,
             file_path,
             max_file_bytes=_max_bytes(settings.excel_max_size_mb),
@@ -123,13 +257,13 @@ async def _process_excel_upload(file_path: str, source_filename: str | None = No
             source_filename=source_filename,
         )
     except (ValueError, OSError) as exc:
-        logger.warning("Excel upload rejected: %s", exc)
+        logger.warning("Excel upload rejected (%s).", type(exc).__name__)
         progress.content = str(exc)
         progress.actions = _upload_actions()
         await progress.update()
         return False
-    except Exception:
-        logger.exception("Unexpected Excel ingestion failure.")
+    except Exception as exc:  # noqa: BLE001 - parser and embedding libraries raise varied errors.
+        logger.error("Unexpected Excel ingestion failure (%s).", type(exc).__name__)
         progress.content = (
             "I couldn't process that workbook. Please check that it is a valid .xlsx file."
         )
@@ -154,6 +288,8 @@ async def _process_excel_upload(file_path: str, source_filename: str | None = No
 
 async def _ask_for_pdfs() -> None:
     """Prompt the current user to upload policy and documentation PDFs."""
+    if not await _custom_uploads_allowed():
+        return
     response = await cl.AskFileMessage(
         content=(
             "Choose up to "
@@ -177,11 +313,29 @@ async def _ask_for_pdfs() -> None:
 
 
 async def _process_pdf_uploads(file_paths: list[str]) -> bool:
-    """Index PDF files in the current session and report ingestion errors."""
+    """Reserve ingestion capacity and remove temporary PDF files."""
+    if not await _custom_uploads_allowed():
+        _delete_uploaded_files(file_paths)
+        return False
+    with reserve_slot(_INGESTION_SLOTS) as acquired:
+        if not acquired:
+            _delete_uploaded_files(file_paths)
+            await cl.Message(
+                content="Another file is being processed. Please wait and try again."
+            ).send()
+            return False
+        try:
+            return await _process_pdf_uploads_locked(file_paths)
+        finally:
+            _delete_uploaded_files(file_paths)
+
+
+async def _process_pdf_uploads_locked(file_paths: list[str]) -> bool:
+    """Index PDFs while the process-wide ingestion slot is held."""
     progress = cl.Message(content="Reading PDF files and extracting text...")
     await progress.send()
     try:
-        chunks, page_count = await asyncio.to_thread(
+        chunks, page_count = await run_bounded_thread(
             load_pdf_chunks,
             file_paths,
             max_file_bytes=_max_bytes(settings.pdf_max_size_mb),
@@ -194,15 +348,15 @@ async def _process_pdf_uploads(file_paths: list[str]) -> bool:
         cache_dir = (
             str(settings.embedding_cache_dir) if settings.embedding_cache_dir is not None else None
         )
-        engine = await asyncio.to_thread(RAGEngine.from_chunks, chunks, cache_dir=cache_dir)
+        engine = await run_bounded_thread(RAGEngine.from_chunks, chunks, cache_dir=cache_dir)
     except IngestionError as exc:
-        logger.warning("PDF upload rejected: %s", exc)
+        logger.warning("PDF upload rejected (%s).", type(exc).__name__)
         progress.content = str(exc)
         progress.actions = _upload_actions()
         await progress.update()
         return False
-    except Exception:
-        logger.exception("PDF ingestion or embedding failed.")
+    except Exception as exc:  # noqa: BLE001 - parser and embedding libraries raise varied errors.
+        logger.error("PDF ingestion or embedding failed (%s).", type(exc).__name__)
         progress.content = "I couldn't process those PDFs. Please check the files and try again."
         progress.actions = _upload_actions()
         await progress.update()
@@ -224,6 +378,17 @@ async def _process_attached_files(message: cl.Message) -> bool:
     elements = [
         element for element in (message.elements or []) if isinstance(element, Element)
     ]
+    file_paths = [element.path for element in elements if element.path]
+    try:
+        if not await _custom_uploads_allowed():
+            return False
+        return await _process_attached_files_content(elements)
+    finally:
+        _delete_uploaded_files(file_paths)
+
+
+async def _process_attached_files_content(elements: list[Element]) -> bool:
+    """Validate and ingest attached files after the public-mode check."""
     if not elements:
         return False
 
@@ -260,19 +425,30 @@ async def _process_attached_files(message: cl.Message) -> bool:
 
 async def _load_sample_data() -> None:
     """Load the bundled XLSX and PDF examples into this session."""
+    with reserve_slot(_INGESTION_SLOTS) as acquired:
+        if not acquired:
+            await cl.Message(
+                content="Another file is being processed. Please wait and try again."
+            ).send()
+            return
+        await _load_sample_data_locked()
+
+
+async def _load_sample_data_locked() -> None:
+    """Load bundled examples while the process-wide ingestion slot is held."""
     sample_dir = Path(__file__).parent / "sample_data"
     excel_path = sample_dir / "sample_sales.xlsx"
     pdf_path = sample_dir / "sample_policy.pdf"
     services = _services()
     try:
-        database = await asyncio.to_thread(
+        database = await run_bounded_thread(
             load_excel,
             excel_path,
             max_file_bytes=_max_bytes(settings.excel_max_size_mb),
             max_sheets=settings.excel_max_sheets,
             max_cells=settings.excel_max_cells,
         )
-        chunks, page_count = await asyncio.to_thread(
+        chunks, page_count = await run_bounded_thread(
             load_pdf_chunks,
             [pdf_path],
             max_file_bytes=_max_bytes(settings.pdf_max_size_mb),
@@ -283,9 +459,9 @@ async def _load_sample_data() -> None:
         cache_dir = (
             str(settings.embedding_cache_dir) if settings.embedding_cache_dir is not None else None
         )
-        engine = await asyncio.to_thread(RAGEngine.from_chunks, chunks, cache_dir=cache_dir)
-    except Exception:
-        logger.exception("Bundled sample data could not be loaded.")
+        engine = await run_bounded_thread(RAGEngine.from_chunks, chunks, cache_dir=cache_dir)
+    except Exception as exc:  # noqa: BLE001 - bundled ingestion needs a safe user-facing failure.
+        logger.error("Bundled sample data could not be loaded (%s).", type(exc).__name__)
         await cl.Message(
             content="Sample data could not be loaded. Please check the bundled sample files."
         ).send()
@@ -313,41 +489,62 @@ async def _load_sample_data() -> None:
 @cl.action_callback("upload_excel")
 async def upload_excel_action(_: cl.Action) -> None:
     """Start an Excel workbook upload."""
-    try:
-        await _ask_for_excel()
-    finally:
-        await cl.context.emitter.task_end()
+    if not await _protected_action_allowed() or not await _custom_uploads_allowed():
+        return
+    with _SESSION_REGISTRY.operation(cl.context.session.id) as admitted:
+        if not admitted:
+            await cl.Message(content="Another operation is already running in this session.").send()
+            return
+        try:
+            await _ask_for_excel()
+        finally:
+            await cl.context.emitter.task_end()
 
 
 @cl.action_callback("upload_pdfs")
 async def upload_pdfs_action(_: cl.Action) -> None:
     """Start a PDF collection upload."""
-    try:
-        await _ask_for_pdfs()
-    finally:
-        await cl.context.emitter.task_end()
+    if not await _protected_action_allowed() or not await _custom_uploads_allowed():
+        return
+    with _SESSION_REGISTRY.operation(cl.context.session.id) as admitted:
+        if not admitted:
+            await cl.Message(content="Another operation is already running in this session.").send()
+            return
+        try:
+            await _ask_for_pdfs()
+        finally:
+            await cl.context.emitter.task_end()
 
 
 @cl.action_callback("load_sample")
 async def load_sample_action(_: cl.Action) -> None:
     """Load bundled demo data for the current session."""
-    await _load_sample_data()
+    if not await _protected_action_allowed():
+        return
+    with _SESSION_REGISTRY.operation(cl.context.session.id) as admitted:
+        if not admitted:
+            await cl.Message(content="Another operation is already running in this session.").send()
+            return
+        await _load_sample_data()
 
 
 @cl.action_callback("clear_data")
 async def clear_data_action(_: cl.Action) -> None:
     """Reset the session-local data and chat state."""
-    services = _services()
-    if services.database is not None:
-        services.database.close()
-    services.database = None
-    services.rag_engine = None
-    services.chat_history.clear()
-    services.graph = build_graph(services)
-    cl.user_session.set("services", services)
-    await cl.Message(
-        content="This session's data was cleared. Upload new files or load sample data to continue."
-    ).send()
+    if not await _protected_action_allowed():
+        return
+    with _SESSION_REGISTRY.operation(cl.context.session.id) as admitted:
+        if not admitted:
+            await cl.Message(content="Another operation is already running in this session.").send()
+            return
+        services = _services()
+        services.clear_data()
+        services.graph = build_graph(services)
+        cl.user_session.set("services", services)
+        await cl.Message(
+            content="This session's data was cleared. Upload new files or load sample data to continue.",
+            actions=_upload_actions(),
+        ).send()
 
 
 @cl.action_callback("starter_q_1")
@@ -371,23 +568,22 @@ async def starter_q_3_action(_: cl.Action) -> None:
 @cl.on_chat_start
 async def on_chat_start() -> None:
     """Initialize private session services and show the starter actions."""
+    _ensure_session_cleanup_task()
+    session_id = cl.context.session.id
     services = SessionServices(settings=settings)
+    services.upload_directory = Path(cl.context.session.files_dir).resolve()
+    if not _SESSION_REGISTRY.register(session_id, services, _cleanup_services):
+        cl.user_session.set("active_session_admitted", False)
+        await cl.Message(
+            content="The demo has reached its active-session limit. Please try again later."
+        ).send()
+        return
     services.graph = build_graph(services)
     cl.user_session.set("services", services)
-    cl.user_session.set("demo_access_allowed", False)
+    cl.user_session.set("active_session_admitted", True)
+    cl.user_session.set("demo_access_allowed", not bool(settings.demo_access_password))
     actions = [
-        cl.Action(
-            name="upload_excel",
-            label="Upload Excel (.xlsx)",
-            payload={},
-            icon="table",
-        ),
-        cl.Action(
-            name="upload_pdfs",
-            label="Upload PDFs (policy docs)",
-            payload={},
-            icon="file-text",
-        ),
+        *([] if settings.public_demo_mode else _upload_actions()),
         cl.Action(
             name="load_sample",
             label="Load sample data",
@@ -410,26 +606,90 @@ async def on_chat_start() -> None:
                 icon="sparkles",
             )
         )
-    welcome = (
-        "Welcome! Upload an Excel workbook for spreadsheet questions and PDFs for "
-        "policy/document questions. Use the starter prompts or ask your own question."
+    notice = (
+        "Privacy notice: questions, spreadsheet context, SQL results, and retrieved document "
+        "excerpts may be sent to the configured external AI provider. Do not upload confidential, "
+        "personal, or sensitive information."
     )
+    if settings.public_demo_mode:
+        notice += " This public demo uses bundled sample data; custom file uploads are disabled."
+    if settings.public_demo_mode:
+        welcome = (
+            "Welcome! Load the bundled sample data to try spreadsheet and policy questions. "
+            "Custom uploads are disabled in this public demo. Use a starter prompt or ask your "
+            "own question.\n\n"
+            + notice
+        )
+    else:
+        welcome = (
+            "Welcome! Upload an Excel workbook for spreadsheet questions and PDFs for "
+            "policy/document questions. Use the starter prompts or ask your own question.\n\n"
+            + notice
+        )
     if settings.demo_access_password:
-        welcome += " Demo access is protected by a password."
+        welcome += "\n\nDemo access is password protected. Enter the password in chat to continue."
     await cl.Message(content=welcome, actions=actions).send()
+
+
+@cl.on_chat_end
+async def on_chat_end() -> None:
+    """Release session resources when Chainlit reports a disconnect."""
+    _SESSION_REGISTRY.remove(cl.context.session.id, _cleanup_services)
 
 
 @cl.on_message
 async def on_message(message: cl.Message) -> None:
-    """Run the per-session graph, stream its answer, and record one Q&A event."""
+    """Serialize per-session work and reserve global question capacity."""
+    session_id = cl.context.session.id
+    if not _SESSION_REGISTRY.touch(session_id):
+        _delete_message_uploads(message)
+        await cl.Message(content="This session has expired. Please refresh the page.").send()
+        return
+    requires_question_slot = bool(message.content.strip()) and _session_is_authenticated()
+    acquired_question = False
+    if requires_question_slot:
+        acquired_question = _QUESTION_SLOTS.acquire(blocking=False)
+        if not acquired_question:
+            _delete_message_uploads(message)
+            await cl.Message(
+                content="The assistant is handling its current request capacity. Please try again shortly."
+            ).send()
+            return
+    try:
+        with _SESSION_REGISTRY.operation(session_id) as admitted:
+            if not admitted:
+                _delete_message_uploads(message)
+                await cl.Message(
+                    content="Another operation is already running in this session."
+                ).send()
+                return
+            await _handle_message(message)
+    finally:
+        if acquired_question:
+            _QUESTION_SLOTS.release()
+
+
+async def _handle_message(message: cl.Message) -> None:
+    """Run the authenticated message logic and record its final result."""
     if settings.demo_access_password and not _session_is_authenticated():
-        submitted = message.content.strip()
-        if submitted == settings.demo_access_password:
+        result = _PASSWORD_ATTEMPTS.check(
+            message.content.strip(),
+            settings.demo_access_password,
+        )
+        if result == "success":
+            _delete_message_uploads(message)
             cl.user_session.set("demo_access_allowed", True)
             await cl.Message(content="Access granted. Please ask your question.").send()
             return
+        if result == "locked":
+            _delete_message_uploads(message)
+            await cl.Message(
+                content="Too many failed password attempts. Please wait before trying again."
+            ).send()
+            return
+        _delete_message_uploads(message)
         await cl.Message(
-            content="This demo is password protected. Please enter the demo password to continue."
+            content="This demo is password protected. Please enter the correct password to continue."
         ).send()
         return
 
@@ -441,14 +701,26 @@ async def on_message(message: cl.Message) -> None:
     try:
         validate_user_question(original_question, settings.llm_max_question_chars)
     except LLMGatewayError as exc:
+        _delete_message_uploads(message)
         await cl.Message(content=exc.user_message, actions=_upload_actions()).send()
         return
     if original_question and _session_rate_limited():
+        _delete_message_uploads(message)
         await cl.Message(
             content=(
                 f"You have reached the current per-session limit of "
                 f"{settings.max_questions_per_window} questions in "
                 f"{settings.rate_limit_window_minutes} minutes. Please wait and try again."
+            ),
+            actions=_upload_actions(),
+        ).send()
+        return
+    if original_question and not _GLOBAL_QUESTION_LIMITER.admit():
+        _delete_message_uploads(message)
+        await cl.Message(
+            content=(
+                f"The process-wide limit of {settings.global_max_questions_per_window} questions "
+                f"in {settings.rate_limit_window_minutes} minutes has been reached. Please try later."
             ),
             actions=_upload_actions(),
         ).send()
@@ -460,6 +732,11 @@ async def on_message(message: cl.Message) -> None:
         if not original_question:
             return
 
+    await _run_question(message, original_question)
+
+
+async def _run_question(message: cl.Message, original_question: str) -> None:
+    """Run the existing graph and render its answer for one admitted question."""
     services = _services()
     graph = services.graph or build_graph(services)
     services.graph = graph
@@ -536,8 +813,10 @@ async def on_message(message: cl.Message) -> None:
             error=message_text,
         )
         return
-    except Exception:
-        logger.exception("Graph execution failed.")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - graph nodes may raise framework/provider errors.
+        logger.error("Graph execution failed (%s).", type(exc).__name__)
         message_text = (
             "Something went wrong while answering. Please try again; the error has been logged."
         )
@@ -619,8 +898,6 @@ async def on_message(message: cl.Message) -> None:
         started=started,
         error=result.get("sql_error", "") or "; ".join(trace_errors),
     )
-
-
 async def _show_agent_steps(state: AssistantState) -> None:
     """Render planner, executor, and insight details as collapsible Chainlit steps."""
     trace = state.get("trace", [])
@@ -678,6 +955,8 @@ def _write_qa_log(
     error: str,
 ) -> None:
     """Write the required structured record without logging uploaded contents."""
+    if not qa_logging_enabled(settings):
+        return
     trace = state.get("trace", []) if state else []
     latency = {event["agent"].lower(): event["duration_ms"] for event in trace}
     sources = sorted(

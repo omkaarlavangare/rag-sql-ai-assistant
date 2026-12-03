@@ -121,11 +121,6 @@ def _keyword_route(question: str, chat_history: list[dict[str, str]]) -> Planner
     )
 
 
-def _fallback_route(question: str, chat_history: list[dict[str, str]]) -> PlannerDecision:
-    """Rule-based fallback when the hosted model is unavailable."""
-    return _keyword_route(question, chat_history)
-
-
 def _planner_failure(
     state: AssistantState,
     question: str,
@@ -154,7 +149,7 @@ async def run_planner(
     state: AssistantState,
     services: SessionServices,
 ) -> dict[str, object]:
-    """Rewrite and classify one user message, with upload guards and a fallback route."""
+    """Rewrite and classify one user message, with upload guards and terminal failures."""
     started = time.perf_counter()
     question = state["question"]
     chat_history = state.get("chat_history", [])
@@ -207,26 +202,14 @@ async def run_planner(
             started,
             LLMGatewayError(LLMErrorCategory.PROVIDER, "planner", exc),
         )
-    except Exception:
-        logger.exception("Planner processing failed; using rule-based fallback.")
-        decision = heuristic
-        reason = decision.reason
-        route = decision.route
-        plan = decision.plan
-        standalone_question = decision.standalone_question.strip() or rewritten_question
-        if route == "hybrid":
-            if services.database is None or services.rag_engine is None:
-                error_message = (
-                    "Please upload both an Excel workbook and policy PDFs before asking combined questions."
-                )
-        elif route == "sql" and services.database is None:
-            error_message = (
-                "Please upload an Excel (.xlsx) file before asking spreadsheet questions."
-            )
-        elif route == "rag" and services.rag_engine is None:
-            error_message = (
-                "Please upload one or more policy PDFs before asking document questions."
-            )
+    except Exception as exc:  # noqa: BLE001 - malformed model responses must end the graph safely.
+        logger.error("Planner processing failed (%s).", type(exc).__name__)
+        return _planner_failure(
+            state,
+            rewritten_question,
+            started,
+            LLMGatewayError(LLMErrorCategory.PROVIDER, "planner", exc),
+        )
     else:
         standalone_question = decision.standalone_question.strip() or rewritten_question
         route = decision.route

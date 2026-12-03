@@ -1,6 +1,5 @@
 """LangGraph construction for the session-scoped SQL + RAG assistant."""
 
-from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from assistant.agents.executor import run_rag_executor, run_sql_executor
@@ -52,4 +51,4 @@ def build_graph(services: SessionServices):
         },
     )
     builder.add_edge("insight", END)
-    return builder.compile(checkpointer=MemorySaver())
+    return builder.compile()

@@ -44,9 +44,18 @@ class Settings(BaseSettings):
     llm_sql_max_output_tokens: int = Field(default=512, ge=1)
     llm_insight_max_output_tokens: int = Field(default=1_024, ge=1)
     llm_circuit_cooldown_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
-    max_questions_per_window: int = Field(default=20, ge=1)
+    max_questions_per_window: int = Field(default=5, ge=1)
     rate_limit_window_minutes: int = Field(default=10, ge=1)
+    global_max_questions_per_window: int = Field(default=30, ge=1)
+    max_concurrent_questions: int = Field(default=2, ge=1)
+    max_concurrent_ingestions: int = Field(default=1, ge=1)
+    max_active_sessions: int = Field(default=10, ge=1)
+    session_idle_timeout_seconds: float = Field(default=1_800, gt=0, allow_inf_nan=False)
+    demo_password_max_failures: int = Field(default=5, ge=1)
+    demo_password_window_minutes: int = Field(default=10, ge=1)
     demo_access_password: str = ""
+    public_demo_mode: bool = False
+    detailed_qa_logging: bool = False
     log_dir: Path = Path("logs")
     log_max_bytes: int = Field(default=2 * 1024 * 1024, ge=1024)
     log_backup_count: int = Field(default=3, ge=1)

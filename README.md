@@ -160,12 +160,27 @@ questions below. Stop the container with `Ctrl+C`.
 | Serialized prompt size | 100,000 UTF-8 bytes | `LLM_MAX_INPUT_BYTES` |
 | Planner / SQL / Insight output | 512 / 512 / 1,024 tokens | `LLM_PLANNER_MAX_OUTPUT_TOKENS`, `LLM_SQL_MAX_OUTPUT_TOKENS`, `LLM_INSIGHT_MAX_OUTPUT_TOKENS` |
 | Provider failure cooldown | 60 seconds | `LLM_CIRCUIT_COOLDOWN_SECONDS` |
+| Questions per session per 10-minute window | 5 | `MAX_QUESTIONS_PER_WINDOW` |
+| Questions per process per 10-minute window | 30 | `GLOBAL_MAX_QUESTIONS_PER_WINDOW` |
+| Simultaneous questions across the process | 2 | `MAX_CONCURRENT_QUESTIONS` |
+| Simultaneous ingestion operations across the process | 1 | `MAX_CONCURRENT_INGESTIONS` |
+| Active sessions per process | 10 | `MAX_ACTIVE_SESSIONS` |
+| Idle session expiration | 30 minutes | `SESSION_IDLE_TIMEOUT_SECONDS` |
+| Failed password attempts across the process | 5 per 10 minutes | `DEMO_PASSWORD_MAX_FAILURES`, `DEMO_PASSWORD_WINDOW_MINUTES` |
 
-Uploading a new Excel workbook replaces that session's prior workbook.
-Uploading PDFs replaces that session's current PDF collection. No uploaded
-data, database connection, vector store, or chat history is shared across user
-sessions. Generated SQL is parsed by SQLGlot and only one bounded SQLite
-`SELECT` can execute on a query-only connection.
+By default, private/custom-upload mode allows Excel and PDF uploads. Set
+`PUBLIC_DEMO_MODE=true` to reject arbitrary uploads on the server and use only
+the bundled sample data; upload controls are also hidden in this mode. This is
+the recommended setting for the public Hugging Face demo. When public-demo
+mode is disabled, uploading a new Excel workbook or PDF collection replaces
+that session's previous data. Session data, database connections, vectors, and
+chat history are isolated. Generated SQL is parsed by SQLGlot and only one
+bounded SQLite `SELECT` can execute on a query-only connection.
+
+The public-demo mode does not sandbox document parsers. Before enabling
+unrestricted custom uploads for strangers, add parser isolation and further
+resource controls; file-size and content limits alone are not a parser
+security boundary.
 
 The embedding model is loaded once per app process and reused for inference;
 each session still owns separate document vectors and source metadata. Its
@@ -176,6 +191,13 @@ bound expanded XLSX/PDF contents, so cell and extracted-text caps are enforced
 as well. These are per-upload safety bounds, not a guarantee that every
 deployment fits a 512 MB memory plan; concurrent sessions each add their own
 database, PDF chunks, and vectors.
+
+Question limits, password-attempt throttling, concurrency slots, and active
+session limits are process-local. They are shared by sessions handled by one
+process, but are not coordinated across multiple workers or replicas and reset
+on restart. Excess concurrent work is rejected rather than queued. Idle
+sessions are cleaned up after 30 minutes by default, and disconnected sessions
+release their data and upload files.
 
 ## Deploy to Hugging Face Spaces (Docker)
 
@@ -194,8 +216,10 @@ deploy.
    runtime settings.
 3. Add `GROQ_API_KEY` under the Space's **Settings → Variables and secrets**.
    Add `LLM_PROVIDER`, `LLM_MODEL`, and other application settings there only
-   when overriding defaults. Keep model API keys in the Space's secret
-   settings, never in GitHub Actions or committed files.
+   when overriding defaults. For a public sample-data demo, set
+   `PUBLIC_DEMO_MODE=true`; this disables custom uploads server-side. Keep
+   model API keys in the Space's secret settings, never in GitHub Actions or
+   committed files.
 4. Push changes to GitHub's `main` branch. Check the CI/CD workflow and the
    Space's build/runtime logs, then test sample data and uploads. The workflow
    stages the committed Git revision and uploads it through the Hugging Face
@@ -203,8 +227,14 @@ deploy.
 
 The Docker image installs locked dependencies, downloads the FastEmbed model
 during image build, runs as a non-root user, and serves Chainlit on port `7860`.
-Keep the Space private or set `DEMO_ACCESS_PASSWORD` if you do not want the
-demo publicly accessible. A public app can use your hosted LLM API quota.
+Before making a Space public, inspect its repository for stale secrets,
+uploaded files, logs, and runtime artifacts. The CI deployment uses narrowly
+scoped deletion patterns for known secret-file and runtime-artifact paths on
+future uploads; it has not deleted any remote files as part of this change.
+Manually remove any confirmed stale files from the Space repository before
+public release. Keep the Space private or set `DEMO_ACCESS_PASSWORD` if you
+want an additional password gate. A public app can still use your hosted LLM
+API quota.
 
 ## Render alternative
 
@@ -227,16 +257,23 @@ is already cached. Free-host disks are ephemeral: `logs/app.log` and
 `logs/app.log` records application events and failures with rotating backups,
 including privacy-preserving LLM purpose, outcome, duration, and available
 provider token usage.
-`logs/qa_log.jsonl` records one JSON object per question with its route, plan,
-SQL, result row count, retrieved source names, per-agent and total latency,
-retry count, and final answer. Uploaded file contents and API keys are not
-written to the logs.
+Detailed Q&A logging is disabled by default (`DETAILED_QA_LOGGING=false`) and
+is forcibly disabled when `PUBLIC_DEMO_MODE=true`. In private/custom-upload
+mode, explicitly enabling it writes each question, plan, generated SQL, result
+row count, source names, latency, retry count, and answer to
+`logs/qa_log.jsonl`. Treat that file as sensitive and disable this option for
+public deployments. Both application and optional Q&A log files rotate at
+2 MiB with three backups by default. Safe gateway operational metadata is
+logged without prompts, provider bodies, credentials, or document excerpts.
 
 ## Hardening and polish
 
 The app now includes:
 
-- Per-session rate limiting: 20 questions per 10 minutes by default.
+- Per-session and process-wide question admission limits: 5 per session and
+  30 process-wide questions per 10 minutes by default.
+- Process-wide bounds of 2 simultaneous questions, 1 ingestion, and 10 active
+  sessions; work over these limits is rejected rather than queued.
 - Request timeout protection for graph execution, so a slow or stalled model call fails gracefully.
 - Clear-data and starter-question actions in the UI.
 - Optional demo access gate via `DEMO_ACCESS_PASSWORD`.
@@ -271,11 +308,13 @@ uv run python evals/run_evals.py
 
 ### Demo access gate
 
-Set `DEMO_ACCESS_PASSWORD` in `.env` to require a password before users can ask a question. Leave it empty to keep the demo open.
+Set `DEMO_ACCESS_PASSWORD` in `.env` to require a password before users can ask a question. Leave it empty to keep the demo open. Failed password attempts are throttled across sessions in the current process. The bundled-data public demo is selected separately with `PUBLIC_DEMO_MODE=true`; it does not require a password.
 
 ## Current limitations
 
 - The app still relies on a hosted model API key for the planner and insight steps.
 - The in-memory database, vector store, and chat history disappear when the session ends or the server restarts.
+- Application admission limits and the LLM gateway budget are not coordinated across processes, persistently stored, or provider-enforced billing caps; restarts reset them. Configure provider-side spending limits and alerts.
+- Custom uploads are disabled in public-demo mode, but unrestricted uploads need parser sandboxing before being exposed to strangers.
 - Uploaded data remains memory-resident while its session is active; large datasets or several concurrent sessions may exceed small free-tier memory limits. The default cell/text caps reduce this risk but should be tuned to the host's measured headroom.
 - Free-host disk is ephemeral; logs and any local caches reset after restart.

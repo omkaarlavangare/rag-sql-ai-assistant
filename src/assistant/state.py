@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -62,6 +63,7 @@ class SessionServices:
     chat_model: BaseChatModel | None = None
     graph: Any | None = None
     chat_history: list[dict[str, str]] = field(default_factory=list)
+    upload_directory: Path | None = None
 
     def get_chat_model(self, purpose: LLMPurpose | None = None) -> BaseChatModel:
         """Return this session's lazily initialized hosted chat model."""
@@ -84,3 +86,18 @@ class SessionServices:
     def get_llm_gateway(self) -> LLMGateway:
         """Return the shared process-scoped invocation gateway."""
         return get_llm_gateway()
+
+    def clear_data(self) -> None:
+        """Release session-owned data and explicit conversational history."""
+        if self.database is not None:
+            self.database.close()
+        self.database = None
+        self.rag_engine = None
+        self.chat_history.clear()
+
+    def cleanup(self) -> None:
+        """Release every resource owned by a disconnected or expired session."""
+        self.clear_data()
+        self.chat_model = None
+        self.graph = None
+        self.upload_directory = None

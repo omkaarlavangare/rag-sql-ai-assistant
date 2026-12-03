@@ -14,6 +14,29 @@ venv/
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+*.jks
+*.keystore
+*.crt
+*.cer
+*.der
+*.asc
+id_rsa*
+id_ed25519*
+.aws/
+.ssh/
+secrets/
+credentials/
+*service-account*.json
+.netrc
+.npmrc
+.pypirc
+credentials*.json
+secrets*.json
 
 # Runtime files and logs
 .files/

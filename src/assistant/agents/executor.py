@@ -8,6 +8,7 @@ from typing import Any
 
 from assistant.llm_gateway import LLMGatewayError
 from assistant.prompts import sql_messages
+from assistant.runtime_controls import run_bounded_thread
 from assistant.state import AssistantState, SessionServices, TraceEvent
 from assistant.tools.sql_engine import SQLExecutionError
 from assistant.tools.sql_guard import SQLValidationError, validate_select
@@ -122,7 +123,7 @@ async def run_sql_executor(
                 retry_count=retry_count,
             )
         except SQLValidationError as exc:
-            logger.warning("Generated SQL was blocked by the safety validator: %s", exc)
+            logger.warning("Generated SQL was blocked by the safety validator.")
             retry_count = min(attempt + 1, max_retries)
             if attempt >= max_retries:
                 return _sql_error_update(
@@ -133,8 +134,8 @@ async def run_sql_executor(
                     error=exc,
                     retry_count=retry_count,
                 )
-        except Exception as exc:
-            logger.exception("SQL response processing failed.")
+        except Exception as exc:  # noqa: BLE001 - response adapters can fail in provider-specific ways.
+            logger.error("SQL response processing failed (%s).", type(exc).__name__)
             message = "The SQL query could not be prepared. Please try rephrasing your question."
             return _sql_error_update(
                 state,
@@ -146,14 +147,14 @@ async def run_sql_executor(
             )
 
     try:
-        result = await asyncio.to_thread(
+        result = await run_bounded_thread(
             database.execute_select,
             query,
             max_rows=services.settings.sql_max_rows,
             timeout_seconds=services.settings.sql_timeout_seconds,
         )
     except SQLExecutionError as exc:
-        logger.exception("Read-only SQL execution failed.")
+        logger.warning("Read-only SQL execution failed (%s).", type(exc).__name__)
         retry_count = min(retry_count + 1, max_retries + 1)
         if retry_count > max_retries:
             retry_count = max_retries + 1
@@ -197,13 +198,13 @@ async def run_rag_executor(
         return _sql_error_update(state, started, message, message)
 
     try:
-        chunks = await asyncio.to_thread(
+        chunks = await run_bounded_thread(
             engine.retrieve,
             state.get("standalone_question", state["question"]),
             services.settings.rag_top_k,
         )
-    except Exception as exc:
-        logger.exception("PDF retrieval failed.")
+    except Exception as exc:  # noqa: BLE001 - retrieval backends may raise varied errors.
+        logger.error("PDF retrieval failed (%s).", type(exc).__name__)
         message = "The PDF search failed. Please try again or re-upload the documents."
         return _sql_error_update(state, started, message, message, error=exc)
 

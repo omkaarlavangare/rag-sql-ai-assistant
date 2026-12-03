@@ -73,8 +73,14 @@ async def run_insight(
                 "Hello! I can answer questions about your uploaded Excel data or PDF documents. "
                 "Upload one or both to get started."
             )
-        elif route == "hybrid" and not state.get("sql_result", {}).get("records") and not state.get("retrieved_chunks"):
-            answer = "I couldn't find both the spreadsheet evidence and the policy details needed for that answer."
+        elif route == "hybrid" and not state.get("retrieved_chunks"):
+            answer = (
+                "I couldn't find supporting policy evidence, so I can't confirm the combined answer."
+            )
+        elif route == "hybrid" and not state.get("sql_result", {}).get("records"):
+            answer = (
+                "I couldn't find matching spreadsheet rows, so I can't confirm the combined answer."
+            )
         elif route == "sql" and not state.get("sql_result", {}).get("records"):
             answer = (
                 "The spreadsheet query returned no matching rows, so I can't confirm an answer."
@@ -106,8 +112,8 @@ async def run_insight(
                 logger.warning("Insight invocation failed (%s).", exc.category.value)
                 model_error = exc.category.value
                 answer = exc.user_message
-            except Exception:
-                logger.exception("Insight model call failed.")
+            except Exception as exc:  # noqa: BLE001 - response adapters can fail unexpectedly.
+                logger.error("Insight model call failed (%s).", type(exc).__name__)
                 model_error = "The insight model call failed."
                 answer = (
                     "I couldn't generate a grounded answer because the language model is "
